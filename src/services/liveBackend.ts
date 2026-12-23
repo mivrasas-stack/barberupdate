@@ -289,6 +289,7 @@ export function mapAppointment(r:Db,tenant:string,services:Service[],zone='Ameri
   const start=dayParts(txt(r,'starts_at'),zone),end=dayParts(txt(r,'ends_at'),zone);
   return {
     id:txt(r,'id'),businessId:tenant,barberId:txt(r,'barber_id'),
+    startsAt:txt(r,'starts_at'),timeZone:zone,
     customerId:txt(r,'customer_user_id'),customerName:txt(r,'customer_name','Cliente'),
     customerPhone:txt(r,'customer_phone'),serviceId:txt(r,'service_id'),
     serviceName:service?.name||'',date:start.date,startTime:start.time,endTime:end.time,
@@ -509,6 +510,22 @@ export async function getAvailabilitySlots(tenant:string,barberId:string,service
  if(!response.ok)throw Error(json.error||'No fue posible consultar la disponibilidad.');
  const list:{starts_at:string}[]=Array.isArray(json.slots)?json.slots:[];
  return [...new Set<string>(list.map(s=>dayParts(s.starts_at,zone).time))].sort();
+}
+export async function moveAppointment(appointment:Appointment,date:string,time:string){
+  const {businessId,id,startsAt,timeZone}=appointment;
+  if(!businessId||!startsAt)throw Error('Actualiza la agenda antes de mover la cita.');
+  // Resolve the wall clock time in the shop's zone, independently of the device.
+  const wallTime=Date.parse(date+'T'+time+':00Z');
+  const local=dayParts(new Date(wallTime).toISOString(),timeZone);
+  const offset=Date.parse(local.date+'T'+local.time+':00Z')-wallTime;
+  const target=new Date(wallTime-offset).toISOString();
+  const resolved=dayParts(target,timeZone);
+  if(resolved.date!==date||resolved.time!==time)throw Error('La hora no existe en esta fecha.');
+  await backendRequest('/tenants/'+businessId+'/appointments/'+id+'/reschedule',{
+    method:'PATCH',body:JSON.stringify({startsAt:target,expectedStartsAt:startsAt,barberId:appointment.barberId})
+  });
+  // A poll that began before the PATCH can still contain the original hour.
+  await activeRefresh?.catch(()=>{});
 }
 export async function addBooking(tenant:string,data:{barberId:string;serviceId:string;date:string;startTime:string;customerName:string;customerPhone:string;notes?:string;whatsappOptIn?:boolean},zone='America/Bogota'){
  // Obtain a server-computed instant instead of constructing a misleading UTC timestamp in the browser.

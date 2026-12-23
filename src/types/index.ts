@@ -117,6 +117,8 @@ export type AppointmentStatus =
 export type PaymentMethod = 'cash' | 'debit' | 'credit' | 'transfer' | 'nequi' | 'daviplata' | 'split';
 
 export interface Appointment {
+  startsAt?: string;
+  timeZone?: string;
   id: string;
   businessId?: string;
   barberId: string;

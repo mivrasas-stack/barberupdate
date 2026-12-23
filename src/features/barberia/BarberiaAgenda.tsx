@@ -1,3 +1,5 @@
+import {BookingTimeSelect} from '../../components/common/BookingTimeSelect';
+import {useAppointmentMove} from '../../components/common/useAppointmentMove';
 import React, {useEffect,useState} from 'react';
 import {useRollingAgendaDate,rollingAgendaDays,shiftAgendaDate} from '../../utils/agendaDates';
 import { useApp } from '../../context/AppContext';
@@ -98,18 +100,25 @@ export const BarberiaAgenda: React.FC = () => {
     '15:00', '16:00', '17:00', '18:00', '19:00', '20:00',
   ];
 
+  const mover = useAppointmentMove(setSelectedDate);
+  const [creating, setCreating] = useState(false);
   const handleCreateAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
     const service = state.services.find(s => s.id === newServiceId);
     if (!service) return;
     if(isLiveBackend){
+      if(creating)return;
+      setCreating(true);
       try{
         await addBooking(shopId,{barberId:newBarberId,serviceId:service.id,date:selectedDate,
-          startTime:newStartTime,customerName:newCustName,customerPhone:newCustPhone,notes:newNotes});
-        await refreshLiveData();
-        addToast('Reserva creada en BarberOS','success');
+          startTime:newStartTime,customerName:newCustName,customerPhone:newCustPhone,whatsappOptIn:true,notes:newNotes});
         setIsNewAptModalOpen(false);setNewCustName('');setNewCustPhone('');setNewDiscount(null);
+        await refreshLiveData().then(
+          () => addToast('Cita agendada', 'success'),
+          () => addToast('Cita guardada. Actualiza la agenda para verla.', 'error')
+        );
       }catch(error){addToast(error instanceof Error?error.message:'Error al reservar','error');}
+      finally{setCreating(false);}
       return;
     }
 
@@ -237,6 +246,7 @@ export const BarberiaAgenda: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {mover.dialog}
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#242424]">
         <div>
@@ -429,7 +439,7 @@ export const BarberiaAgenda: React.FC = () => {
 
               {/* Grid Body */}
               <div className="divide-y divide-white/[0.05]">
-                {gridHours.map(hour => {
+                {Array.from(new Set([...gridHours, ...appointments.map(a => a.startTime.slice(0, 2) + ":00")])).sort().map(hour => {
                   const hourPrefix = hour.split(':')[0];
 
                   return (
@@ -448,6 +458,7 @@ export const BarberiaAgenda: React.FC = () => {
                         return (
                           <div
                             key={day.date}
+                            {...mover.slot(day.date, hour)}
                             className={`p-1.5 border-r border-white/[0.08] last:border-r-0 relative group transition-colors ${
                               day.isToday ? 'bg-[var(--gold-primary)]/[0.02]' : 'hover:bg-white/[0.02]'
                             }`}
@@ -470,6 +481,7 @@ export const BarberiaAgenda: React.FC = () => {
                                   return (
                                     <div
                                       key={apt.id}
+                                      {...mover.card(apt)}
                                       onClick={() => setInspectingId(apt.id)}
                                       className={`p-2.5 rounded-2xl border ${badgeColor} backdrop-blur-md shadow-md transition-all duration-200 hover:scale-[1.03] active:scale-[0.98] cursor-pointer text-left group/card`}
                                     >
@@ -497,6 +509,7 @@ export const BarberiaAgenda: React.FC = () => {
                                 onClick={() => {
                                   setSelectedDate(day.date);
                                   setNewStartTime(hour);
+                                  if (selectedBarberId !== 'all') setNewBarberId(selectedBarberId);
                                   setIsNewAptModalOpen(true);
                                 }}
                                 className="w-full h-full min-h-[72px] rounded-xl border border-transparent hover:border-dashed hover:border-white/20 hover:bg-white/[0.03] flex flex-col items-center justify-center opacity-0 hover:opacity-100 transition-all duration-200 text-neutral-400 hover:text-[var(--gold-primary)] cursor-pointer active:scale-95"
@@ -524,12 +537,13 @@ export const BarberiaAgenda: React.FC = () => {
           </div>
 
           <div className="space-y-2">
-            {timeSlots.map(time => {
+            {Array.from(new Set([...timeSlots, ...appointments.map(a => a.startTime)])).sort().map(time => {
               const aptsAtTime = appointments.filter(a => a.startTime === time);
 
               return (
                 <div
                   key={time}
+                  {...mover.slot(selectedDate, time)}
                   className="flex items-start gap-4 p-2.5 rounded-xl border border-neutral-800/80 bg-[#171717] hover:border-neutral-700 transition-colors"
                 >
                   {/* Time label */}
@@ -541,10 +555,11 @@ export const BarberiaAgenda: React.FC = () => {
                   <div className="flex-1 space-y-2">
                     {aptsAtTime.length === 0 ? (
                       <div className="text-[11px] text-neutral-600 italic py-1 flex items-center justify-between">
-                        <span>Horario disponible</span>
+                        <span>Sin citas que empiecen aquí</span>
                         <button
                           onClick={() => {
                             setNewStartTime(time);
+                            if (selectedBarberId !== 'all') setNewBarberId(selectedBarberId);
                             setIsNewAptModalOpen(true);
                           }}
                           className="opacity-0 hover:opacity-100 text-[10px] text-[var(--gold-primary)] font-bold px-2 py-0.5 rounded bg-[var(--gold-primary)]/10"
@@ -565,6 +580,7 @@ export const BarberiaAgenda: React.FC = () => {
                         return (
                           <div
                             key={apt.id}
+                            {...mover.card(apt)}
                             className={`p-3 rounded-xl border ${cardBg} flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs`}
                           >
                             <div className="flex items-center gap-3">
@@ -725,6 +741,12 @@ export const BarberiaAgenda: React.FC = () => {
           </div>}
          </dl>
          <div className="space-y-3 border-t border-[#303030] pt-4">
+          {mover.canMove(inspectingApt) && (
+            <button type="button" onClick={() => { setInspectingId(null); mover.open(inspectingApt); }}
+              className="w-full rounded-xl border border-[var(--gold-primary)] p-3 text-xs font-bold text-[var(--gold-primary)]">
+              Mover cita
+            </button>
+          )}
           {['pending','confirmed','waiting'].includes(inspectingApt.status)&&<button disabled={statusBusy} onClick={()=>void handleStatus(inspectingApt,'in_service')}
            className="w-full rounded-xl bg-[var(--gold-primary)] px-4 py-3 text-xs font-bold text-black disabled:opacity-50">
             <Play className="mr-1 inline h-4 w-4"/>Iniciar corte
@@ -829,15 +851,16 @@ export const BarberiaAgenda: React.FC = () => {
               </div>
 
               <div>
-                <label className="text-neutral-400 block mb-1">Teléfono Móvil (WhatsApp)</label>
+                <label className="text-neutral-400 block mb-1">WhatsApp del cliente</label>
                 <input
-                  type="text"
+                  type="tel"
                   required
                   value={newCustPhone}
                   onChange={e => setNewCustPhone(e.target.value)}
                   placeholder="+57 300 123 4567"
                   className="w-full bg-[#181818] border border-[#2a2a2a] rounded-lg px-3 py-2 text-white font-mono"
                 />
+                {isLiveBackend && <p className="mt-1 text-xs text-neutral-400">La confirmación se enviará a este número por WhatsApp.</p>}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -871,15 +894,8 @@ export const BarberiaAgenda: React.FC = () => {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-neutral-400 block mb-1">Hora de Inicio</label>
-                  <select
-                    value={newStartTime}
-                    onChange={e => setNewStartTime(e.target.value)}
-                    className="w-full bg-[#181818] border border-[#2a2a2a] rounded-lg px-3 py-2 text-white font-mono cursor-pointer"
-                  >
-                    {timeSlots.map(t => (
-                      <option key={t} value={t}>{t}</option>
-                    ))}
-                  </select>
+                  <BookingTimeSelect tenant={shopId} barber={newBarberId} service={newServiceId} date={selectedDate}
+                    value={newStartTime} onChange={setNewStartTime} fallback={timeSlots} />
                 </div>
 
                 <div>
@@ -909,7 +925,7 @@ export const BarberiaAgenda: React.FC = () => {
                   Cancelar
                 </button>
                 <button
-                  type="submit"
+                  type="submit" disabled={creating}
                   className="px-4 py-2 rounded-xl bg-[var(--gold-primary)] text-black font-bold hover:bg-[var(--gold-hover)]"
                 >
                   Confirmar Cita

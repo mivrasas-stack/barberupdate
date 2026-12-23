@@ -1,3 +1,5 @@
+import {BookingTimeSelect} from '../../components/common/BookingTimeSelect';
+import {useAppointmentMove} from '../../components/common/useAppointmentMove';
 import React, {useEffect,useState} from 'react';
 import {rollingAgendaDays,shiftAgendaDate,useRollingAgendaDate,todayInBogota} from '../../utils/agendaDates';
 import {isLiveBackend,addBooking,updateBooking,refreshLiveData,finishAndPayAppointment,fetchAppointmentReceipt,type AppointmentPaymentReceipt} from '../../services/liveBackend';
@@ -103,18 +105,25 @@ export const BarberoAgenda: React.FC = () => {
     setIsNewModalOpen(true);
   };
 
+  const mover = useAppointmentMove(setCurrentDateStr);
+  const [creating, setCreating] = useState(false);
   const handleCreateAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
     const service=state.services.find(s=>s.id===formServiceId);
     if(!service||!barber.businessId){addToast('Selecciona un servicio de tu barbería.','error');return;}
     if(isLiveBackend){
+      if(creating)return;
+      setCreating(true);
       try{
         await addBooking(barber.businessId,{barberId:barber.id,serviceId:service.id,date:formDate,
-         startTime:formTime,customerName:formCustName,customerPhone:formCustPhone,notes:formNotes});
-        await refreshLiveData();
-        addToast('Cita agendada','success');
+         startTime:formTime,customerName:formCustName,customerPhone:formCustPhone,whatsappOptIn:true,notes:formNotes});
         setIsNewModalOpen(false);
+        await refreshLiveData().then(
+          () => addToast('Cita agendada', 'success'),
+          () => addToast('Cita guardada. Actualiza la agenda para verla.', 'error')
+        );
       }catch(error){addToast(error instanceof Error?error.message:'No fue posible reservar la cita','error');}
+      finally{setCreating(false);}
       return;
     }
     const res = barberStore.createAppointment({
@@ -252,6 +261,7 @@ export const BarberoAgenda: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {mover.dialog}
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#242424]">
         <div>
@@ -457,7 +467,7 @@ export const BarberoAgenda: React.FC = () => {
 
               {/* Grid Body: Hours vs Days */}
               <div className="divide-y divide-white/[0.05]">
-                {gridHours.map(hour => {
+                {Array.from(new Set([...gridHours, ...weekAppointments.map(a => a.startTime.slice(0, 2) + ":00")])).sort().map(hour => {
                   return (
                     <div key={hour} className="grid grid-cols-8 min-h-[92px]">
                       {/* Left Hour Column */}
@@ -478,6 +488,7 @@ export const BarberoAgenda: React.FC = () => {
                         return (
                           <div
                             key={day.date}
+                            {...mover.slot(day.date, hour)}
                             className={`p-1.5 border-r border-white/[0.08] last:border-r-0 relative group transition-colors ${
                               day.isToday ? 'bg-[var(--gold-primary)]/[0.02]' : 'hover:bg-white/[0.02]'
                             }`}
@@ -500,6 +511,7 @@ export const BarberoAgenda: React.FC = () => {
                                   return (
                                     <div key={apt.id} className="space-y-1.5">
                                     <button
+                                      {...mover.card(apt)}
                                       onClick={() => setInspectingApt(apt)}
                                       className={`w-full text-left p-2.5 rounded-2xl border ${badgeColor} backdrop-blur-md shadow-md transition-all duration-200 hover:scale-[1.03] active:scale-[0.98] cursor-pointer block group/card`}
                                     >
@@ -662,6 +674,12 @@ export const BarberoAgenda: React.FC = () => {
               {inspectingApt.notes&&<p className="text-xs text-neutral-300">Notas: {inspectingApt.notes}</p>}
               {inspectingApt.cancellationReason&&<p className="text-xs text-rose-300">Motivo: {inspectingApt.cancellationReason}</p>}
             </div>
+          {mover.canMove(inspectingApt) && (
+            <button type="button" onClick={() => { setInspectingApt(null); mover.open(inspectingApt); }}
+              className="w-full rounded-xl border border-[var(--gold-primary)] p-3 text-xs font-bold text-[var(--gold-primary)]">
+              Mover cita
+            </button>
+          )}
             {quickActions(inspectingApt)}
             {['pending','confirmed','waiting'].includes(inspectingApt.status)&&
               <button onClick={()=>beginCancellation(inspectingApt,'cancelled')}
@@ -782,15 +800,16 @@ export const BarberoAgenda: React.FC = () => {
               </div>
 
               <div>
-                <label className="text-neutral-400 block mb-1">Teléfono Móvil (WhatsApp)</label>
+                <label className="text-neutral-400 block mb-1">WhatsApp del cliente</label>
                 <input
-                  type="text"
+                  type="tel"
                   required
                   value={formCustPhone}
                   onChange={e => setFormCustPhone(e.target.value)}
                   placeholder="+57 310 987 6543"
                   className="w-full bg-[#181818] border border-[#2a2a2a] rounded-lg px-3 py-2 text-white font-mono"
                 />
+                {isLiveBackend && <p className="mt-1 text-xs text-neutral-400">La confirmación se enviará a este número por WhatsApp.</p>}
               </div>
 
               <div>
@@ -820,15 +839,8 @@ export const BarberoAgenda: React.FC = () => {
 
                 <div>
                   <label className="text-neutral-400 block mb-1">Hora de Inicio</label>
-                  <select
-                    value={formTime}
-                    onChange={e => setFormTime(e.target.value)}
-                    className="w-full bg-[#181818] border border-[#2a2a2a] rounded-lg px-3 py-2 text-white font-mono cursor-pointer"
-                  >
-                    {gridHours.map(h => (
-                      <option key={h} value={h}>{h}</option>
-                    ))}
-                  </select>
+                  <BookingTimeSelect tenant={barber.businessId || ''} barber={barber.id} service={formServiceId} date={formDate}
+                    value={formTime} onChange={setFormTime} fallback={gridHours} />
                 </div>
               </div>
 
@@ -847,7 +859,7 @@ export const BarberoAgenda: React.FC = () => {
                 <button type="button" onClick={() => setIsNewModalOpen(false)} className="px-4 py-2 text-neutral-400">
                   Cancelar
                 </button>
-                <button type="submit" className="px-4 py-2 rounded-xl bg-[var(--gold-primary)] text-black font-bold">
+                <button type="submit" disabled={creating} className="px-4 py-2 rounded-xl bg-[var(--gold-primary)] text-black font-bold">
                   Confirmar en Agenda
                 </button>
               </div>

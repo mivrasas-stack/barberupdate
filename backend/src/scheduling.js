@@ -38,23 +38,31 @@ export function validateSlotDate(value,now=Date.now()) {
 }
 const rescheduleBody=z.object({
   startsAt:z.iso.datetime({offset:true}),
+  expectedStartsAt:z.iso.datetime({offset:true}).optional(),
   barberId:id.optional()
 }).strict();
 
 export async function registerSchedulingRoutes(app,{db,security}) {
   const {authenticated,limited,requireTenant}=security;
-  async function reschedule(req,tenantId,appointmentId,customerOnly){
+  async function reschedule(req,tenantId,appointmentId,customerOnly,staffRole){
     const value=parseOrThrow(rescheduleBody,req.body);
     const newStart=new Date(value.startsAt);
     const minimum=Date.now()+(customerOnly?2*3600000:5*60000);
     if(newStart.getTime()<minimum||newStart.getTime()>Date.now()+365*86400000)
       failure(400,'La nueva cita debe estar dentro del plazo permitido');
     return db.transaction(async tx=>{
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[tenantId+':booking-status']);
       const original=await tx.query(
         'SELECT id,tenant_id,customer_user_id,barber_id,service_id,starts_at,ends_at,status,reschedule_count FROM public.appointments WHERE tenant_id=$1 AND id=$2',
         [tenantId,appointmentId]);
       if(!original.rowCount) failure(404,'Reserva no encontrada');
       const before=original.rows[0];
+      if(staffRole==='barber'){
+        const own=await tx.query('SELECT 1 FROM public.barbers WHERE tenant_id=$1 AND id=$2 AND user_id=$3',
+          [tenantId,before.barber_id,req.actor.id]);
+        if(!own.rowCount || (value.barberId && value.barberId!==before.barber_id))
+          failure(403,'Solo puedes mover citas dentro de tu propia agenda');
+      }
       if(customerOnly){
         if(before.customer_user_id!==req.actor.id) failure(403,'Solo puedes modificar una reserva propia');
         if(new Date(before.starts_at).getTime()<Date.now()+2*3600000)
@@ -63,6 +71,8 @@ export async function registerSchedulingRoutes(app,{db,security}) {
       if(!['pending','confirmed'].includes(before.status)) failure(409,'Reserva no reprogramable');
       const newBarber=value.barberId||before.barber_id;
       const oldStarts=new Date(before.starts_at).getTime();
+      if(value.expectedStartsAt && Date.parse(value.expectedStartsAt)!==oldStarts)
+        failure(409,'Esta cita ya cambió de hora. Vuelve a abrirla en la agenda.');
       if(newStart.getTime()===oldStarts&&newBarber===before.barber_id)
         failure(409,'La reserva ya se encuentra en ese horario');
       // Consistent advisory-lock order serializes scheduling changes and new
@@ -75,7 +85,7 @@ export async function registerSchedulingRoutes(app,{db,security}) {
         'SELECT barber_id,starts_at,status,ends_at FROM public.appointments WHERE tenant_id=$1 AND id=$2 FOR UPDATE',
         [tenantId,appointmentId]);
       const current=locked.rows[0];
-      if(current.barber_id!==before.barber_id ||
+      if(!current || current.barber_id!==before.barber_id ||
         new Date(current.starts_at).getTime()!==oldStarts ||
         current.status!==before.status)failure(409,'La reserva cambio durante la reprogramacion: recarga la agenda');
       const target=await tx.query(
@@ -86,9 +96,15 @@ export async function registerSchedulingRoutes(app,{db,security}) {
       if(!Number.isFinite(duration)||duration<300000||duration>600*60000)
         failure(409,'Duracion original invalida');
       const newEnd=new Date(newStart.getTime()+duration);
-      const business=await tx.query("SELECT opening_hours,time_zone FROM public.tenants WHERE id=$1 AND status='active'",[tenantId]);
+      const business=await tx.query("SELECT opening_hours,time_zone,accepting_bookings FROM public.tenants WHERE id=$1 AND status='active'",[tenantId]);
       if(!business.rowCount||!checkBusinessSlot(business.rows[0].opening_hours,business.rows[0].time_zone,newStart,newEnd))
         failure(409,'La nueva cita está fuera de los días u horas de atención de la barbería');
+      if(business.rows[0].accepting_bookings===false)
+        failure(409,'La barbería tiene las reservas pausadas');
+      const blackout=await tx.query(`SELECT 1 FROM public.tenant_booking_blackouts
+        WHERE tenant_id=$1 AND ($2::timestamptz AT TIME ZONE $3)::date BETWEEN start_date AND end_date LIMIT 1`,
+        [tenantId,newStart.toISOString(),business.rows[0].time_zone]);
+      if(blackout.rowCount)failure(409,'La barbería está cerrada en esa fecha');
       return (await tx.query(
         'UPDATE public.appointments SET barber_id=$3,starts_at=$4,ends_at=$5,updated_at=now() WHERE id=$2 AND tenant_id=$1 RETURNING id,tenant_id,barber_id,service_id,starts_at,ends_at,status,reschedule_count',
         [tenantId,appointmentId,newBarber,newStart.toISOString(),newEnd.toISOString()]
@@ -119,8 +135,8 @@ export async function registerSchedulingRoutes(app,{db,security}) {
     routes.patch('/api/v1/tenants/:tenantId/appointments/:appointmentId/reschedule',async req=>{
       const tenant=parseOrThrow(id,req.params.tenantId);
       const appointment=parseOrThrow(id,req.params.appointmentId);
-      await requireTenant(db,tenant,req.actor.id,['owner','manager']);
-      return reschedule(req,tenant,appointment,false);
+      const role=await requireTenant(db,tenant,req.actor.id,['owner','manager','barber']);
+      return reschedule(req,tenant,appointment,false,role);
     });
     routes.get('/api/v1/tenants/:tenantId/barbers/:barberId/hours',async req=>{
       const tenant=parseOrThrow(id,req.params.tenantId),barber=parseOrThrow(id,req.params.barberId);
