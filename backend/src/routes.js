@@ -145,6 +145,20 @@ export async function registerRoutes(app,{config,db,security}) {
           if(existing.rows[0].request_hash && existing.rows[0].request_hash!==requestHash) failure(409,'Idempotency-Key reutilizada con datos diferentes');
           return {row:existing.rows[0],repeated:true};
         }
+        // Older staff forms omit whatsappOptIn. Keep the original payload hash for retries.
+        let manualNotice=false;
+        if(x.whatsappOptIn===undefined){
+          const member=await tx.query(`SELECT 1 FROM public.tenant_members m
+            JOIN public.barbers b ON b.tenant_id=m.tenant_id AND b.id=$3
+            WHERE m.tenant_id=$1 AND m.user_id=$2 AND
+              (m.role IN ('owner','manager') OR (m.role='barber' AND b.user_id=m.user_id))`,
+            [tenant,req.actor.id,x.barberId]);
+          if(member.rowCount){
+            try{contactPhone=normalizeBookingPhone(x.customerPhone);}
+            catch(err){failure(400,err.message);}
+            manualNotice=true;
+          }
+        }
         // Customers linked by QR may book only their affiliated tenant and,
         // for a professional-specific QR, that one barber. Preserve the
         // existing booking flow for accounts that have no QR affiliations.
@@ -175,7 +189,12 @@ export async function registerRoutes(app,{config,db,security}) {
         // without a separate checkbox or a second API request. Persist opt-in
         // before the appointment INSERT so the DB trigger queues the notice
         // atomically, after all authorization and availability checks.
-        if(x.whatsappOptIn===true){
+        if(manualNotice){
+          // A legacy request cannot reactivate a previously revoked number.
+          await tx.query(
+            'INSERT INTO public.whatsapp_consents(tenant_id,user_id,phone_e164) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+            [tenant,req.actor.id,contactPhone]);
+        }else if(x.whatsappOptIn===true){
           await tx.query(
             'INSERT INTO public.whatsapp_consents(tenant_id,user_id,phone_e164) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id,phone_e164) DO UPDATE SET consented_at=now(),revoked_at=NULL',
             [tenant,req.actor.id,contactPhone]);

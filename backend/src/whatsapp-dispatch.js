@@ -1,5 +1,9 @@
 import {createTemplateMessage,isWhatsAppDeliveryAllowed,normalizeWhatsAppPhone,normalizeBookingPhone,sendWhatsAppTemplate,validateTemplateName} from './whatsapp-cloud.js';
 
+const barberMoveTemplate={
+  name:'barbernow_cita_reprogramada_util_v1',
+  params:['business_name','customer_name','date','time','barber_name']
+};
 const validStatuses=['pending','confirmed'];
 const paramsAllowed=new Set(['customer_name','business_name','barber_name','service_name','date','time','cancellation_reason']);
 function getParams(row,template){
@@ -28,7 +32,7 @@ async function setStatus(db,id,status,failureCode=null,providerId=null){
 }
 function eventIsCurrent(job,appointment){
   if(job.event_kind==='cancelled')return appointment.status==='cancelled';
-  if(job.event_kind==='barber_created')return appointment.status==='confirmed'&&job.event_version===0;
+  if(job.event_kind==='barber_created')return appointment.status==='confirmed'&&job.event_version===appointment.reschedule_count;
   if(!validStatuses.includes(appointment.status))return false;
   if(job.event_kind==='reminder'||job.event_kind==='rescheduled')
     return appointment.reschedule_count===job.event_version;
@@ -67,7 +71,9 @@ export async function processWhatsAppJobs({db,config,fetcher=fetch,maxBatch=10})
         "SELECT a.customer_name,a.customer_phone,a.starts_at,a.status,a.reschedule_count,a.cancellation_reason,t.name AS business_name,t.time_zone,s.name AS service_name,b.name AS barber_name,b.user_id AS barber_user_id,b.whatsapp_phone AS barber_whatsapp_phone,b.whatsapp_opt_in AS barber_whatsapp_opt_in,b.status AS barber_status,c.enabled,c.language_code,c.templates,op.consented_at,op.revoked_at FROM public.whatsapp_messages m JOIN public.appointments a ON a.id=m.appointment_id AND a.tenant_id=m.tenant_id JOIN public.tenants t ON t.id=m.tenant_id AND t.status='active' JOIN public.services s ON s.id=a.service_id AND s.tenant_id=a.tenant_id JOIN public.barbers b ON b.id=a.barber_id AND b.tenant_id=a.tenant_id LEFT JOIN public.whatsapp_tenant_settings c ON c.tenant_id=m.tenant_id LEFT JOIN public.whatsapp_consents op ON op.tenant_id=m.tenant_id AND op.user_id=m.user_id AND op.phone_e164=m.phone_e164 WHERE m.id=$1",
         [job.id]);
       const row=found.rows[0];
-      const spec=row?.templates?.[job.event_kind];
+      const configured=row?.templates?.[job.event_kind];
+      const barberMove=job.event_kind==='barber_created'&&job.event_version>0;
+      const spec=barberMove?barberMoveTemplate:configured;
       // A professional authorizes messages on their own BarberNow profile.
       // Staff notifications are separate from the client's appointment consent.
       const staffMessage=job.event_kind==='barber_created';
@@ -79,7 +85,7 @@ export async function processWhatsAppJobs({db,config,fetcher=fetch,maxBatch=10})
       const eligible=staffMessage
         ? Boolean(row&&eventIsCurrent(job,row)&&row.enabled===true&&
           row.barber_status==='active'&&row.barber_whatsapp_opt_in===true&&
-          row.barber_user_id===job.user_id&&destinationMatch&&spec?.name)
+          row.barber_user_id===job.user_id&&destinationMatch&&configured?.name)
         : row&&eventIsCurrent(job,row)&&
           normalizeWhatsAppPhone(row.customer_phone)===normalizeWhatsAppPhone(job.phone_e164)&&
           isWhatsAppDeliveryAllowed({
@@ -91,7 +97,7 @@ export async function processWhatsAppJobs({db,config,fetcher=fetch,maxBatch=10})
           });
       if(!eligible){await setStatus(db,job.id,'suppressed','not_eligible');continue;}
       const message=createTemplateMessage({to:job.phone_e164,name:validateTemplateName(spec.name),
-        language:row.language_code,parameters:getParams(row,spec),headerText:spec.headerText??null});
+        language:barberMove?'es':row.language_code,parameters:getParams(row,spec),headerText:spec.headerText??null});
       const {messageId}=await sendWhatsAppTemplate({
         accessToken:config.whatsappAccessToken,
         phoneNumberId:config.whatsappPhoneNumberId,

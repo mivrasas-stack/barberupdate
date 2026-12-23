@@ -54,10 +54,10 @@ test('only the linked professional can explicitly opt into WhatsApp; invalid pho
  }finally{await app.close()}
 });
 
-function mockedDelivery({opted=true,phone='+573001234567',staffUser=staff}={}){
+function mockedDelivery({version=0,revision=0,opted=true,phone='+573001234567',staffUser=staff}={}){
  let taken=false,posted=[],states=[];
  const job={id:message,tenant_id:tenant,appointment_id:appointment,user_id:staff,
-   phone_e164:'+573001234567',event_kind:'barber_created',event_version:0};
+   phone_e164:'+573001234567',event_kind:'barber_created',event_version:version};
  const db={transaction:async cb=>cb(db),query:async(sql,args=[])=>{
   if(sql.includes("UPDATE public.whatsapp_messages SET status='manual_review'"))return {rows:[],rowCount:0};
   if(sql.includes("SELECT * FROM public.whatsapp_messages WHERE status='queued'")){
@@ -70,7 +70,7 @@ function mockedDelivery({opted=true,phone='+573001234567',staffUser=staff}={}){
   }
   if(sql.includes('SELECT a.customer_name,a.customer_phone')){
    const record={customer_name:'Cliente QA',customer_phone:'+573009998888',
-    starts_at:new Date(Date.now()+86400000),status:'confirmed',reschedule_count:0,
+    starts_at:new Date(Date.now()+86400000),status:'confirmed',reschedule_count:revision,
     business_name:'Barbería QA',time_zone:'America/Bogota',service_name:'Corte',barber_name:'Barbero QA',
     barber_user_id:staffUser,barber_whatsapp_phone:phone,barber_whatsapp_opt_in:opted,barber_status:'active',
     enabled:true,language_code:'es',templates:{barber_created:{name:'barbernow_nueva_cita_barbero_util_v1',
@@ -134,4 +134,24 @@ test('unified contact uses the signed-in identity, normalizes the mobile and pre
     assert.equal((await app.inject({method:'PATCH',url:path,payload:{phone:'3001234567',userId:customer}})).statusCode,400);
     assert.deepEqual(calls,[[staff,tenant,null,null],[staff,tenant,'+573001234567',null]]);
   } finally {await app.close();}
+});
+
+test('only the current move reaches the subscribed professional with the revised time',async()=>{
+  for(const options of [{version:1,revision:1},{version:1,revision:2},{version:1,revision:1,opted:false}]){
+    const fixture=mockedDelivery(options);
+    await processWhatsAppJobs({db:fixture.db,fetcher:fixture.fetcher,maxBatch:1,config:{
+      whatsappSendEnabled:true,whatsappAccessToken:'test',whatsappPhoneNumberId:'123456789',whatsappGraphVersion:'v23.0'
+    }});
+    if(options.opted===false||options.version!==options.revision){
+      assert.equal(fixture.posted.length,0);
+      continue;
+    }
+    assert.equal(fixture.posted.length,1);
+    const [notice]=fixture.posted;
+    assert.equal(notice.to,'573001234567');
+    assert.equal(notice.template.name,'barbernow_cita_reprogramada_util_v1');
+    const values=notice.template.components[0].parameters.map(p=>p.text);
+    assert.equal(values.length,5);
+    assert.deepEqual([values[0],values[1],values[4]],['Barbería QA','Cliente QA','Barbero QA']);
+  }
 });

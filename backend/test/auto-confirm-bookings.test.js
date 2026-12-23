@@ -19,6 +19,7 @@ test('a new customer booking is automatically confirmed and idempotent without s
   query:async(sql,args=[])=>{
    queries.push({sql,args});
    if(sql.includes('pg_advisory_xact_lock'))return {rowCount:1,rows:[{}]};
+   if(sql.includes('SELECT 1 FROM public.tenant_members m'))return {rowCount:1,rows:[{}]};
    if(sql.includes('SELECT tenant_id,barber_id FROM public.customer_links WHERE user_id='))
     return {rowCount:1,rows:[{tenant_id:tenant,barber_id:barber}]};
    if(sql.includes('SELECT opening_hours,time_zone,accepting_bookings FROM public.tenants'))
@@ -82,5 +83,12 @@ test('a new customer booking is automatically confirmed and idempotent without s
   assert.equal(queries.filter(q=>q.sql.includes('INSERT INTO public.appointments')).length,1);
   assert.equal(queries.filter(q=>q.sql.includes('INSERT INTO public.whatsapp_consents')).length,1,
     'Idempotent retry cannot opt in or queue a duplicate booking');
+  rows.length=0;
+  const legacy=await app.inject({...options,headers:{'Idempotency-Key':'legacy-manual-booking'},
+    payload:{...payload,whatsappOptIn:undefined}});
+  assert.equal(legacy.statusCode,201,legacy.body);
+  const manual=queries.filter(q=>q.sql.includes('INSERT INTO public.whatsapp_consents')).at(-1);
+  assert.match(manual.sql,/ON CONFLICT DO NOTHING/);
+  assert.equal(queries.filter(q=>q.sql.includes('INSERT INTO public.appointments')).at(-1).args[5],'+573001112233');
  }finally{await app.close();}
 });

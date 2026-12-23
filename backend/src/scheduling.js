@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import {normalizeBookingPhone} from './whatsapp-cloud.js';
 import { failure, parseOrThrow } from './security.js';
 import {normalizeBusinessHours,businessOpenOnDate,checkBusinessSlot} from './business-hours.js';
 
@@ -41,6 +42,27 @@ const rescheduleBody=z.object({
   expectedStartsAt:z.iso.datetime({offset:true}).optional(),
   barberId:id.optional()
 }).strict();
+
+// Version zero is the original assignment. Each move has its own DB revision.
+async function notifyBarberOfMove(tx, appointment){
+  if(appointment.status!=='confirmed')return;
+  const target=await tx.query(`SELECT b.user_id,b.whatsapp_phone FROM public.barbers b
+    JOIN public.whatsapp_tenant_settings s ON s.tenant_id=b.tenant_id
+    WHERE b.tenant_id=$1 AND b.id=$2 AND b.status='active'
+      AND b.user_id IS NOT NULL AND b.whatsapp_opt_in AND s.enabled
+      AND NULLIF(s.templates->'barber_created'->>'name','') IS NOT NULL`,
+    [appointment.tenant_id,appointment.barber_id]);
+  if(!target.rowCount)return;
+  const barber=target.rows[0];
+  let phone;
+  try{phone=normalizeBookingPhone(barber.whatsapp_phone);}
+  catch{return;} // An invalid staff contact must not block a schedule change.
+  await tx.query(`INSERT INTO public.whatsapp_messages
+      (tenant_id,appointment_id,user_id,phone_e164,event_kind,event_version)
+    VALUES ($1,$2,$3,$4,'barber_created',$5)
+    ON CONFLICT (tenant_id,appointment_id,event_kind,event_version) DO NOTHING`,
+    [appointment.tenant_id,appointment.id,barber.user_id,phone,appointment.reschedule_count]);
+}
 
 export async function registerSchedulingRoutes(app,{db,security}) {
   const {authenticated,limited,requireTenant}=security;
@@ -105,10 +127,12 @@ export async function registerSchedulingRoutes(app,{db,security}) {
         WHERE tenant_id=$1 AND ($2::timestamptz AT TIME ZONE $3)::date BETWEEN start_date AND end_date LIMIT 1`,
         [tenantId,newStart.toISOString(),business.rows[0].time_zone]);
       if(blackout.rowCount)failure(409,'La barbería está cerrada en esa fecha');
-      return (await tx.query(
+      const moved=(await tx.query(
         'UPDATE public.appointments SET barber_id=$3,starts_at=$4,ends_at=$5,updated_at=now() WHERE id=$2 AND tenant_id=$1 RETURNING id,tenant_id,barber_id,service_id,starts_at,ends_at,status,reschedule_count',
         [tenantId,appointmentId,newBarber,newStart.toISOString(),newEnd.toISOString()]
       )).rows[0];
+      await notifyBarberOfMove(tx,moved);
+      return moved;
     });
   }
   const memberAccess=async(req,tenant,barber)=>{
